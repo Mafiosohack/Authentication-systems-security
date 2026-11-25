@@ -62,18 +62,18 @@ def main():
     t1 = get_token()
     print(f"    obtained token T1 = {t1}")
 
-    sc, body = reset(t1, "replay_pw_A")
-    print(f"    use #1 (set 'replay_pw_A') -> HTTP {sc}: {body}")
-    print(f"        login with replay_pw_A ? {login_ok('replay_pw_A')}")
+    sc, body = reset(t1, "replay_password_A")
+    print(f"    use #1 (set 'replay_password_A') -> HTTP {sc}: {body}")
+    print(f"        login with replay_pw_A ? {login_ok('replay_password_A')}")
 
-    sc, body = reset(t1, "replay_pw_B")
-    print(f"    use #2 SAME token (set 'replay_pw_B') -> HTTP {sc}: {body}")
-    print(f"        login with replay_pw_B ? {login_ok('replay_pw_B')}")
+    sc, body = reset(t1, "replay_password_B")
+    print(f"    use #2 SAME token (set 'replay_password_B') -> HTTP {sc}: {body}")
+    print(f"        login with replay_pw_B ? {login_ok('replay_password_B')}")
 
-    sc, body = reset(t1, "replay_pw_C")
-    print(f"    use #3 SAME token (set 'replay_pw_C') -> HTTP {sc}: {body}")
-    print(f"        login with replay_pw_C ? {login_ok('replay_pw_C')}")
-    replay_broken = login_ok("replay_pw_C")
+    sc, body = reset(t1, "replay_password_C")
+    print(f"    use #3 SAME token (set 'replay_password_C') -> HTTP {sc}: {body}")
+    print(f"        login with replay_pw_C ? {login_ok('replay_password_C')}")
+    replay_broken = login_ok("replay_password_C")
 
     # ---- Part B: sibling tokens are never invalidated -------------------
     print("\n[B] NO SIBLING INVALIDATION - a completed reset should burn all")

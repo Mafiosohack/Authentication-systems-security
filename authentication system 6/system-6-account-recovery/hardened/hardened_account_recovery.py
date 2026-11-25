@@ -1,27 +1,38 @@
 """
 System 6 - Account Recovery & Enrollment
-PHASE 3: HARDENED IMPLEMENTATION  (FastAPI)
+PHASE 3: HARDENED IMPLEMENTATION  (FastAPI)  --  revision 2
 
 A clean rebuild of the recovery + enrollment flow with security designed in,
 not patched on. Endpoints and JSON shapes match the vulnerable Flask app so
-the Phase 2 attack scripts run against it UNMODIFIED (same host/port 5000).
+the Phase 2 attack scripts run against it (same host/port 5000).
 
 Each of the 8 vulnerabilities from the CLAUDE.md map is addressed below, and
 every security decision is inline-commented with the WHY and the TRADEOFF.
+
+Revision 2 closes three bypasses a second review found in the first hardening
+attempt (kept as hardened/v1_first_attempt_account_recovery.py):
+  * R2-A  #7 lockout was per-challenge and reset by every new /forgot-password.
+          Now the failure budget is per ADDRESS over 24 h and survives reissue,
+          and code issuance itself is limited.
+  * R2-B  #1 leaked through timing (Argon2 only on the new-account branch) and
+          through the attacker's own inbox (username collision -> "exists"
+          notice). Now both branches do identical work, and an account only
+          exists after its email is verified.
+  * R2-C  /login's missing-account path ran hash()+verify() (2x Argon2), making
+          the timing gap bigger. Now it verifies against one precomputed hash.
 
 Run:  python hardened_account_recovery.py     (serves on 127.0.0.1:5000)
 
 Two operating modes (a study-harness convenience, NOT a product feature):
   * default            -> /outbox returns delivery STATUS ONLY (no secrets).
-                          This is the production-correct behaviour: reset
-                          tokens/OTPs go only to the user's mailbox, never to
-                          a world-readable endpoint. (The vulnerable build's
-                          /outbox was itself a total secret-leak; we remove it.)
   * HARNESS_EXPOSE_TOKENS=1 -> /outbox also returns the raw token/OTP, so the
                           harness can drive the legitimate happy path and can
-                          demonstrate the #6/#8 fixes even when we GENEROUSLY
+                          test the fixes on their merits when we GENEROUSLY
                           assume the attacker already holds a valid token.
-                          Clearly marked test-only; never enable in production.
+  Either way /outbox is harness plumbing that stands in for everybody's
+  mailbox at once. It is NOT production-correct: even redacted, the mere
+  presence of an entry says "this address got mail". Production has no such
+  endpoint; mail goes only to the address on file.
 """
 
 import os
@@ -29,14 +40,15 @@ import time
 import hmac
 import hashlib
 import secrets
+import unicodedata
 from collections import deque, defaultdict
 from typing import Optional
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError, InvalidHashError
+from argon2.exceptions import VerificationError, InvalidHashError
 import uvicorn
 
 app = FastAPI(title="System 6 - Hardened Account Recovery")
@@ -58,34 +70,82 @@ HARNESS_EXPOSE_TOKENS = os.environ.get("HARNESS_EXPOSE_TOKENS", "0") == "1"
 #     TRADEOFF: CPU/memory cost per hash (intentional); fine for auth volumes.
 ph = PasswordHasher()
 
+# --- SECURITY DECISION (R2-C): one precomputed hash of a random value. A
+#     login for a missing account verifies against THIS, so both branches do
+#     exactly one Argon2 verify. v1 did ph.hash()+ph.verify() here, which is
+#     two Argon2 operations and made the missing-account path ~2x SLOWER.
+DUMMY_HASH = ph.hash(secrets.token_urlsafe(16))
+
+# --- Password policy (baseline hygiene, NIST SP 800-63B-4 §3.1.1.2) -------
+#     15 characters minimum for a password used as a single factor (which it
+#     is here); accept at least 64. The 128 cap bounds Argon2 work per request.
+#     No composition rules, per the same section.
+#     TRADEOFF: a breached-password blocklist check is also required by NIST
+#     and is NOT implemented in this harness (no corpus shipped).
+PW_MIN, PW_MAX = 15, 128
+
 # --- Token / OTP lifecycle parameters (VULN #6 / #7) ----------------------
-TOKEN_TTL_SECONDS = 15 * 60      # short-lived reset tokens (15 min)
-OTP_MAX_ATTEMPTS = 5             # per-challenge cap before lockout (VULN #7)
-OTP_LOCK_SECONDS = 15 * 60       # lockout duration after too many tries
-IP_WINDOW_SECONDS = 60           # sliding window for per-IP throttling
-IP_MAX_VERIFY = 20               # max /verify-otp per IP per window
-IP_MAX_RESET = 20                # max /reset-password per IP per window
+TOKEN_TTL_SECONDS = 15 * 60          # reset link token + OTP lifetime
+VERIFY_TTL_SECONDS = 24 * 3600       # email-verification link lifetime
+
+# --- SECURITY DECISION (VULN #7, R2-A): the OTP failure budget belongs to
+#     the ADDRESS, not to the challenge, and it is NOT reset when a new code
+#     is issued. v1 kept the counter on the challenge, so asking for a fresh
+#     code every 4 guesses meant the lockout never fired.
+#     Math: 5 wrong guesses per address per 24 h is ~1,825 guesses a year
+#     against a 10^6 space, ~0.18 % per account per year, and every live code
+#     needs a /forgot-password that mails the victim.
+#     Once the budget is spent, ONLY the OTP path is closed. The 256-bit link
+#     token in the same email keeps working, so an attacker who burns the
+#     budget cannot lock the real user out of recovery (OWASP Forgot Password
+#     Cheat Sheet: do not lock accounts in response to recovery abuse).
+#     The budget is kept for unknown addresses too, so the 400 -> 429 switch
+#     happens at the same count whether or not the account exists.
+OTP_MAX_FAILS = 5
+OTP_FAIL_WINDOW = 24 * 3600
+
+# --- SECURITY DECISION (R2-A): limit how often recovery mail can be issued
+#     per address. Stops mail bombing and caps how many live OTPs exist.
+#     Over the limit the response is the SAME generic 200 (no oracle) and
+#     nothing new is issued.
+RECOVERY_MAX_PER_WINDOW = 5
+RECOVERY_WINDOW = 3600
+
+IP_WINDOW_SECONDS = 60               # sliding window for per-IP throttling
+IP_MAX_VERIFY = 20                   # max /verify-otp per IP per window
+IP_MAX_RESET = 20                    # max /reset-password per IP per window
+IP_MAX_FORGOT = 30                   # max /forgot-password per IP per window
+IP_MAX_REGISTER = 30                 # max /register + /verify-email per IP
 
 
 # ==========================================================================
 # In-memory data store (a study harness; a real app uses a real DB).
 # ==========================================================================
-# users: email -> record. Passwords stored ONLY as Argon2 hashes.
+# users: normalized email -> record. Passwords stored ONLY as Argon2 hashes.
 USERS: dict[str, dict] = {}
 
+# Pending (unverified) registrations: sha256(verify_token) -> record.
+# --- SECURITY DECISION (VULN #1, R2-B): an account does not exist until its
+#     email is verified. This closes account PRE-HIJACKING (attacker signs up
+#     with the victim's address first) and moves the username-collision check
+#     behind proof of email control; see /verify-email.
+PENDING: dict[str, dict] = {}
+
 # Active reset tokens: sha256(token) -> {email, created_at}.
-# --- SECURITY DECISION (VULN #5): we store the token HASHED at rest. A DB
-#     leak then exposes no usable tokens (the attacker would need a preimage
-#     of sha256). The plaintext token exists only in transit + the user's
-#     mailbox. TRADEOFF: we cannot "show the user their token" server-side;
-#     that is a feature, not a bug.
+# --- SECURITY DECISION (VULN #5): tokens are stored HASHED at rest. A DB
+#     leak then exposes no usable tokens (finding a sha256 preimage of a
+#     256-bit random value is infeasible).
 RESET_TOKENS: dict[str, dict] = {}
 
-# OTP challenges: email -> {otp_hash, created_at, attempts, locked_until}.
+# OTP challenges: email -> {otp_hash, created_at}.
+# NOTE ON HONESTY: the OTP is also stored as sha256, but that buys almost
+# nothing. There are only 10^6 codes, so anyone holding the hash recovers the
+# code in well under a second. What protects the OTP is the attempt budget
+# and the 15-minute TTL, not the hash.
 OTP_CHALLENGES: dict[str, dict] = {}
 
-# Per-IP request timestamps for throttling: (bucket, ip) -> deque[timestamps].
-IP_HITS: dict[tuple, deque] = defaultdict(deque)
+# Rolling-window counters: (bucket, key) -> deque[timestamps].
+HITS: dict[tuple, deque] = defaultdict(deque)
 
 # Delivered "mail" (harness observability). Secrets are REDACTED unless the
 # test-only HARNESS_EXPOSE_TOKENS switch is on.
@@ -94,6 +154,33 @@ OUTBOX: dict[str, dict] = {}
 
 def _sha256(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _norm_email(raw: str) -> Optional[str]:
+    """Canonical form used as the account key, or None if it is not an email.
+
+    --- SECURITY DECISION: one canonical key per mailbox, so VICTIM@corp and
+        victim@corp cannot become two accounts. NFKC + lowercase of the whole
+        address. TRADEOFF: RFC 5321 lets the local part be case-sensitive; in
+        practice almost no provider treats it that way, and a duplicate
+        account is the bigger risk.
+        Mail is always delivered to the address STORED on the record, never
+        to the raw input, so a normalization collision (the 2019 GitHub
+        dotless-i class of bug) cannot redirect a reset email.
+    """
+    e = unicodedata.normalize("NFKC", raw).strip().lower()
+    if e.count("@") != 1:
+        return None
+    local, domain = e.split("@")
+    if not local or "." not in domain or domain.startswith(".") or domain.endswith("."):
+        return None
+    return e
+
+
+def _norm_username(raw: str) -> str:
+    # Uniqueness is checked on a case-folded, NFKC form so "Root" and "root"
+    # (or look-alike compatibility characters) count as the same name.
+    return unicodedata.normalize("NFKC", raw).strip().casefold()
 
 
 def _seed():
@@ -112,24 +199,37 @@ def _seed():
 _seed()
 
 
-def _ip_throttled(bucket: str, ip: str, limit: int) -> bool:
-    """Sliding-window per-IP limiter. Returns True if this request is over.
+def _over_limit(bucket: str, key: str, limit: int, window: float, record: bool = True) -> bool:
+    """Sliding-window counter. True if `key` already has `limit` hits.
 
-    --- SECURITY DECISION (VULN #7): attempt caps are enforced per-IP in
-        ADDITION to per-account, so an attacker cannot dodge the per-account
-        lock by spraying one guess each across many accounts from one host.
-        TRADEOFF: shared NAT/proxy egress IPs can throttle innocent users;
-        production would combine this with per-account limits + device signals
-        and a CAPTCHA step rather than IP alone.
+    record=True counts this call as a hit when it is allowed.
+    --- SECURITY DECISION (VULN #7): caps are enforced per-IP in ADDITION to
+        per-address, so one host cannot spray one guess each across many
+        accounts. TRADEOFF: shared NAT/proxy egress IPs can throttle innocent
+        users; behind a reverse proxy request.client.host is the proxy, so a
+        real deployment must take the client IP from a trusted header.
     """
     now = time.time()
-    dq = IP_HITS[(bucket, ip)]
-    while dq and now - dq[0] > IP_WINDOW_SECONDS:
+    dq = HITS[(bucket, key)]
+    while dq and now - dq[0] > window:
         dq.popleft()
     if len(dq) >= limit:
         return True
-    dq.append(now)
+    if record:
+        dq.append(now)
     return False
+
+
+def _ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _too_many(msg="too many requests, slow down"):
+    return JSONResponse({"error": msg}, status_code=429)
+
+
+def _invalid(msg):
+    return JSONResponse({"error": msg}, status_code=400)
 
 
 # ==========================================================================
@@ -139,24 +239,28 @@ def _ip_throttled(bucket: str, ip: str, limit: int) -> bool:
 #     declares. `extra="ignore"` means client-supplied keys like "is_admin"
 #     are silently dropped instead of flowing into the record. Privilege
 #     fields are never client-settable. TRADEOFF: clients that send extra
-#     junk get no error; we favour safe-by-default over strict 422s here, and
-#     the report notes strict mode as an option.
+#     junk get no error; strict mode (extra="forbid", 422) is the alternative.
 class RegisterIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    username: str
-    email: str
-    password: str
+    username: str = Field(min_length=1, max_length=64)
+    email: str = Field(max_length=254)
+    password: str = Field(min_length=PW_MIN, max_length=PW_MAX)
+
+
+class VerifyEmailIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    token: str = Field(max_length=128)
 
 
 class ForgotIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    email: str
+    email: str = Field(max_length=254)
 
 
 class VerifyOtpIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    email: str
-    otp: str
+    email: str = Field(max_length=254)
+    otp: str = Field(max_length=16)
 
 
 class ResetIn(BaseModel):
@@ -165,133 +269,177 @@ class ResetIn(BaseModel):
     # account can only ever come from the token record. This is the fix for
     # VULN #8 (broken account binding / IDOR).
     model_config = ConfigDict(extra="ignore")
-    token: str
-    new_password: str
+    token: str = Field(max_length=128)
+    new_password: str = Field(min_length=PW_MIN, max_length=PW_MAX)
 
 
 class LoginIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    email: str
-    password: str
+    email: str = Field(max_length=254)
+    password: str = Field(max_length=PW_MAX)
 
 
 # ==========================================================================
 # ENROLLMENT
 # ==========================================================================
+REGISTER_RESPONSE = {"status": "if this is a new account, a verification email has been sent"}
+
+
 @app.post("/register")
-async def register(body: RegisterIn):
-    # --- SECURITY DECISION (VULN #1): the response is IDENTICAL whether or
-    #     not the username/email already exists. No "already taken" oracle.
-    #     Real systems send a verification mail either way ("welcome" for a
-    #     new address, "someone tried to sign up with your email" for an
-    #     existing one) so the observable behaviour never reveals membership.
-    #     TRADEOFF: worse signup UX — a user who forgot they have an account
-    #     is not told "email taken" inline; they learn via email instead.
-    exists = body.email in USERS or any(
-        u["username"] == body.username for u in USERS.values()
-    )
-    if not exists:
-        USERS[body.email] = {
-            "username": body.username,
-            "email": body.email,
-            "password_hash": ph.hash(body.password),
-            # VULN #2: is_admin is set by the SERVER, never from input.
-            "is_admin": False,
-        }
-        _deliver(body.email, kind="verify")
+async def register(body: RegisterIn, request: Request):
+    if _over_limit("register", _ip(request), IP_MAX_REGISTER, IP_WINDOW_SECONDS):
+        return _too_many()
+    email = _norm_email(body.email)
+    if email is None:
+        # Shape validation does not depend on whether the account exists.
+        return JSONResponse({"error": "invalid email address"}, status_code=422)
+
+    # --- SECURITY DECISION (VULN #1, R2-B): BOTH branches do the same work.
+    #     The Argon2 hash and the token generation run before we branch, so
+    #     an existing address no longer answers ~40x faster than a new one
+    #     (v1 hashed only on the new branch).
+    password_hash = ph.hash(body.password)
+    verify_token = secrets.token_urlsafe(32)
+    token_hash = _sha256(verify_token)
+
+    if email in USERS:
+        # The address already has an account. The OWNER of that mailbox gets
+        # a notice; the requester learns nothing from the response.
+        _deliver(USERS[email]["email"], kind="exists")
     else:
-        # Same-shaped side effect (a notice email) to keep behaviour uniform.
-        _deliver(body.email, kind="exists")
+        # --- SECURITY DECISION (VULN #1, R2-B): no account yet, only a
+        #     PENDING record. The username is NOT checked here. v1 checked it
+        #     here and mailed an "exists" notice to whatever address came in,
+        #     so registering username=root with your own address put the
+        #     answer in your own inbox. Now a free and a taken username both
+        #     produce the same "verify" mail.
+        PENDING[token_hash] = {
+            "username": body.username, "email": email,
+            "password_hash": password_hash, "created_at": time.time(),
+        }
+        _deliver(email, kind="verify", token=verify_token,
+                 link=f"{BASE_URL}/verify-email?token={verify_token}")
 
     # One generic response for both branches.
-    return {"status": "if this is a new account, a verification email has been sent"}
+    return REGISTER_RESPONSE
+
+
+@app.post("/verify-email")
+async def verify_email(body: VerifyEmailIn, request: Request):
+    if _over_limit("register", _ip(request), IP_MAX_REGISTER, IP_WINDOW_SECONDS):
+        return _too_many()
+    th = _sha256(body.token)
+    rec = PENDING.pop(th, None)
+    if not rec or time.time() - rec["created_at"] > VERIFY_TTL_SECONDS:
+        return _invalid("invalid or expired verification link")
+    if rec["email"] in USERS:
+        # Someone else verified this address first.
+        return _invalid("invalid or expired verification link")
+
+    # --- SECURITY DECISION (VULN #1, R2-B): this is the ONE place a taken
+    #     username is revealed, and only to someone who just proved they
+    #     control a real mailbox. That residual is inherent: any system with
+    #     unique, self-chosen usernames must tell the chooser "taken" at some
+    #     point. Gating it behind email verification makes it slow, per
+    #     mailbox and rate-limited instead of a free unauthenticated oracle.
+    #     TRADEOFF: the user finds out after clicking the link, not inline.
+    wanted = _norm_username(rec["username"])
+    if any(_norm_username(u["username"]) == wanted for u in USERS.values()):
+        return JSONResponse(
+            {"error": "username unavailable; register again with another one"},
+            status_code=409)
+
+    USERS[rec["email"]] = {
+        "username": rec["username"], "email": rec["email"],
+        "password_hash": rec["password_hash"],
+        # VULN #2: is_admin is set by the SERVER, never from input.
+        "is_admin": False,
+    }
+    # Other pending sign-ups for the same address are now dead.
+    for k, r in list(PENDING.items()):
+        if r["email"] == rec["email"]:
+            PENDING.pop(k, None)
+    return {"status": "email verified, account active"}
 
 
 # ==========================================================================
 # RECOVERY — request
 # ==========================================================================
+FORGOT_RESPONSE = {"status": "if that email address has an account, a recovery message has been delivered"}
+
+
 @app.post("/forgot-password")
-async def forgot_password(body: ForgotIn):
-    email = body.email
+async def forgot_password(body: ForgotIn, request: Request):
+    if _over_limit("forgot-ip", _ip(request), IP_MAX_FORGOT, IP_WINDOW_SECONDS):
+        return _too_many()
+    email = _norm_email(body.email) or ""
     user = USERS.get(email)
 
-    # --- SECURITY DECISION (VULN #3 + #5): we ALWAYS do the same work and
-    #     ALWAYS return the same generic message, whether or not the account
-    #     exists. Token + OTP are generated with the `secrets` CSPRNG and
-    #     stored HASHED; the plaintext goes only to the mailbox.
-    #     The wording intentionally avoids confirming THIS address exists.
-    token = secrets.token_urlsafe(32)          # VULN #5: high-entropy, not time-based
-    otp = f"{secrets.randbelow(1_000_000):06d}"  # VULN #5: CSPRNG, not random.*
+    # --- SECURITY DECISION (VULN #3 + #5): the same work runs for known and
+    #     unknown addresses: generate token + OTP with the `secrets` CSPRNG,
+    #     hash both, update the per-address issuance counter. Only the final
+    #     store-and-mail step differs.
+    #     HONEST LIMIT: in production the mail send dominates timing, so the
+    #     send itself must go through an async queue for both branches; this
+    #     harness has no real mail, so that part cannot be demonstrated here.
+    token = secrets.token_urlsafe(32)              # VULN #5: high-entropy, not time-based
+    otp = f"{secrets.randbelow(1_000_000):06d}"    # VULN #5: CSPRNG, not random.*
+    token_hash, otp_hash = _sha256(token), _sha256(otp)
     now = time.time()
+    capped = _over_limit("forgot-addr", email, RECOVERY_MAX_PER_WINDOW, RECOVERY_WINDOW)
 
-    if user is not None:
-        # Persist only for real accounts. Store HASHES only (VULN #5).
-        RESET_TOKENS[_sha256(token)] = {"email": email, "created_at": now}
-        OTP_CHALLENGES[email] = {
-            "otp_hash": _sha256(otp), "created_at": now,
-            "attempts": 0, "locked_until": 0.0,
-        }
+    if user is not None and not capped:
+        RESET_TOKENS[token_hash] = {"email": email, "created_at": now}
+        # A new code replaces the old one, but the failure budget in HITS
+        # is untouched (R2-A).
+        OTP_CHALLENGES[email] = {"otp_hash": otp_hash, "created_at": now}
         # VULN #4: link built from server BASE_URL, never the Host header.
         reset_link = f"{BASE_URL}/reset-password?token={token}"
-        _deliver(email, kind="reset", otp=otp, token=token, reset_link=reset_link)
-    # For unknown emails we do the equivalent hashing work above but persist
-    # nothing — same response, similar timing, no membership signal.
+        _deliver(user["email"], kind="reset", otp=otp, token=token, link=reset_link)
 
-    # --- SECURITY DECISION (VULN #3): identical response for known/unknown.
-    return {"status": "if that email address has an account, a recovery message has been delivered"}
+    # --- SECURITY DECISION (VULN #3): identical response for known/unknown,
+    #     and for over-the-limit requests.
+    return FORGOT_RESPONSE
 
 
 # ==========================================================================
-# RECOVERY — verify OTP  (rate-limited + locked)
+# RECOVERY — verify OTP  (rate-limited, budget per address)
 # ==========================================================================
 @app.post("/verify-otp")
 async def verify_otp(body: VerifyOtpIn, request: Request):
-    ip = request.client.host if request.client else "unknown"
+    if _over_limit("verify", _ip(request), IP_MAX_VERIFY, IP_WINDOW_SECONDS):
+        return _too_many()
+    email = _norm_email(body.email) or ""
 
-    # --- SECURITY DECISION (VULN #7): per-IP throttle first, so a spray from
-    #     one host is capped regardless of which account it targets.
-    if _ip_throttled("verify", ip, IP_MAX_VERIFY):
-        return JSONResponse({"error": "too many attempts, slow down"}, status_code=429)
-
-    challenge = OTP_CHALLENGES.get(body.email)
-    if not challenge:
-        # Do not reveal whether a recovery is pending.
-        return JSONResponse({"error": "invalid or expired code"}, status_code=400)
+    # Budget check BEFORE looking at the challenge, and for every address,
+    # known or not, so the 429 arrives at the same count either way (R2-A).
+    if _over_limit("otp-fail", email, OTP_MAX_FAILS, OTP_FAIL_WINDOW, record=False):
+        return _too_many("too many wrong codes; use the reset link in your email instead")
 
     now = time.time()
+    challenge = OTP_CHALLENGES.get(email)
+    if challenge and now - challenge["created_at"] > TOKEN_TTL_SECONDS:
+        OTP_CHALLENGES.pop(email, None)   # TTL (VULN #6)
+        challenge = None
 
-    # Lockout: too many wrong tries on THIS challenge (VULN #7).
-    if challenge["locked_until"] > now:
-        return JSONResponse(
-            {"error": "account temporarily locked due to too many attempts"},
-            status_code=429,
-        )
-
-    # TTL: an OTP older than the token TTL is dead (VULN #6).
-    if now - challenge["created_at"] > TOKEN_TTL_SECONDS:
-        OTP_CHALLENGES.pop(body.email, None)
-        return JSONResponse({"error": "invalid or expired code"}, status_code=400)
-
-    # --- SECURITY DECISION: constant-time comparison of the OTP hash so we
-    #     leak no timing information about how many leading digits matched.
-    if hmac.compare_digest(challenge["otp_hash"], _sha256(body.otp)):
-        # Success: mint a FRESH short-lived reset token bound to this account
-        # and hand it back. (We cannot return the original link token because
-        # we only stored its hash — by design, VULN #5.)
+    # --- SECURITY DECISION: constant-time comparison of the OTP hash. With
+    #     no challenge we still compare against a random hash so the work is
+    #     the same.
+    expected = challenge["otp_hash"] if challenge else _sha256(secrets.token_hex(8))
+    if hmac.compare_digest(expected, _sha256(body.otp)) and challenge:
+        # Success: mint a FRESH short-lived reset token bound to this account.
+        # (We cannot return the original link token: only its hash is kept.)
         verified = secrets.token_urlsafe(32)
-        RESET_TOKENS[_sha256(verified)] = {"email": body.email, "created_at": now}
-        OTP_CHALLENGES.pop(body.email, None)   # OTP is single-use (VULN #6)
+        RESET_TOKENS[_sha256(verified)] = {"email": email, "created_at": now}
+        OTP_CHALLENGES.pop(email, None)   # OTP is single-use (VULN #6)
         return {"status": "otp verified", "token": verified}
 
-    # Wrong: count the attempt; lock after the cap (VULN #7).
-    challenge["attempts"] += 1
-    if challenge["attempts"] >= OTP_MAX_ATTEMPTS:
-        challenge["locked_until"] = now + OTP_LOCK_SECONDS
-        return JSONResponse(
-            {"error": "account temporarily locked due to too many attempts"},
-            status_code=429,
-        )
-    return JSONResponse({"error": "invalid or expired code"}, status_code=400)
+    # Wrong (or no live code): spend one unit of the address's budget.
+    _over_limit("otp-fail", email, OTP_MAX_FAILS, OTP_FAIL_WINDOW)
+    if _over_limit("otp-fail", email, OTP_MAX_FAILS, OTP_FAIL_WINDOW, record=False):
+        OTP_CHALLENGES.pop(email, None)   # the live code dies with the budget
+        return _too_many("too many wrong codes; use the reset link in your email instead")
+    return _invalid("invalid or expired code")
 
 
 # ==========================================================================
@@ -299,19 +447,19 @@ async def verify_otp(body: VerifyOtpIn, request: Request):
 # ==========================================================================
 @app.post("/reset-password")
 async def reset_password(body: ResetIn, request: Request):
-    ip = request.client.host if request.client else "unknown"
-    if _ip_throttled("reset", ip, IP_MAX_RESET):
-        return JSONResponse({"error": "too many attempts, slow down"}, status_code=429)
+    if _over_limit("reset", _ip(request), IP_MAX_RESET, IP_WINDOW_SECONDS):
+        return _too_many()
 
-    record = RESET_TOKENS.get(_sha256(body.token))
+    th = _sha256(body.token)
+    record = RESET_TOKENS.get(th)
     if not record:
         # Covers unknown, already-used (deleted), and forged tokens (VULN #5/#6).
-        return JSONResponse({"error": "invalid or expired token"}, status_code=400)
+        return _invalid("invalid or expired token")
 
     # TTL enforcement (VULN #6): the created_at we WROTE is now actually CHECKED.
     if time.time() - record["created_at"] > TOKEN_TTL_SECONDS:
-        RESET_TOKENS.pop(_sha256(body.token), None)
-        return JSONResponse({"error": "invalid or expired token"}, status_code=400)
+        RESET_TOKENS.pop(th, None)
+        return _invalid("invalid or expired token")
 
     # --- SECURITY DECISION (VULN #8): the target account comes ONLY from the
     #     token record. There is no client "email" input in ResetIn, so a
@@ -320,7 +468,7 @@ async def reset_password(body: ResetIn, request: Request):
     target_email = record["email"]
     user = USERS.get(target_email)
     if not user:
-        return JSONResponse({"error": "invalid or expired token"}, status_code=400)
+        return _invalid("invalid or expired token")
 
     # Write the new password (Argon2 hash — baseline hygiene).
     user["password_hash"] = ph.hash(body.new_password)
@@ -330,11 +478,14 @@ async def reset_password(body: ResetIn, request: Request):
     #     so a completed reset can never be replayed and older siblings die too.
     #     TRADEOFF: a user with several pending reset emails invalidates them
     #     all on first successful use — the safe choice.
-    for th, rec in list(RESET_TOKENS.items()):
+    #     (This system has no sessions; a real one must also revoke them here.)
+    for t, rec in list(RESET_TOKENS.items()):
         if rec["email"] == target_email:
-            RESET_TOKENS.pop(th, None)
+            RESET_TOKENS.pop(t, None)
     OTP_CHALLENGES.pop(target_email, None)
-    OUTBOX.pop(target_email, None)
+    HITS.pop(("otp-fail", target_email), None)   # recovered: budget starts over
+    # Tell the owner, so an unexpected reset is noticed (OWASP Forgot Password).
+    _deliver(user["email"], kind="password_changed")
 
     return {"status": "password reset", "account": target_email}
 
@@ -344,43 +495,35 @@ async def reset_password(body: ResetIn, request: Request):
 # ==========================================================================
 @app.post("/login")
 async def login(body: LoginIn):
-    user = USERS.get(body.email)
-    if not user:
-        # --- SECURITY DECISION: run a dummy verify so a missing account and a
-        #     wrong password take similar time (no login enumeration channel).
-        try:
-            ph.verify(ph.hash("dummy"), "x")
-        except VerifyMismatchError:
-            pass
-        return JSONResponse({"error": "bad credentials"}, status_code=401)
+    user = USERS.get(_norm_email(body.email) or "")
+    # --- SECURITY DECISION (R2-C): exactly one Argon2 verify on both paths.
     try:
-        ph.verify(user["password_hash"], body.password)
-    except (VerifyMismatchError, InvalidHashError):
+        ph.verify(user["password_hash"] if user else DUMMY_HASH, body.password)
+    except (VerificationError, InvalidHashError):
+        return JSONResponse({"error": "bad credentials"}, status_code=401)
+    if not user:   # unreachable in practice: nobody knows DUMMY_HASH's input
         return JSONResponse({"error": "bad credentials"}, status_code=401)
     return {"status": "ok", "username": user["username"], "is_admin": user["is_admin"]}
 
 
 def _deliver(email: str, kind: str, otp: Optional[str] = None,
-             token: Optional[str] = None, reset_link: Optional[str] = None):
+             token: Optional[str] = None, link: Optional[str] = None):
     """Record a delivered 'email'. Secrets are REDACTED unless the test-only
     HARNESS_EXPOSE_TOKENS switch is enabled (see module docstring).
 
-    --- SECURITY DECISION: in production there is NO endpoint that returns
-        another user's reset token/OTP. The vulnerable build's /outbox handed
-        every secret to anyone; here it exposes only delivery STATUS. This
-        single change is what makes attacks #4/#6/#8 unable to even obtain a
-        token in the default mode.
+    The record keeps the reset fields (otp/token/reset_link) under the same
+    names as the vulnerable build so the attack scripts read it unmodified.
     """
     if HARNESS_EXPOSE_TOKENS:
-        OUTBOX[email] = {"otp": otp, "reset_link": reset_link, "token": token, "kind": kind}
+        entry = {"otp": otp, "token": token, "kind": kind}
     else:
-        OUTBOX[email] = {
-            "otp": None,
-            "reset_link": "(delivered privately to the user's mailbox)",
-            "token": None,
-            "kind": kind,
-            "status": "email dispatched",
-        }
+        entry = {"otp": None, "token": None, "kind": kind, "status": "email dispatched"}
+    if link is not None:
+        entry["reset_link" if kind == "reset" else "link"] = (
+            link if HARNESS_EXPOSE_TOKENS else "(delivered privately to the user's mailbox)")
+    else:
+        entry["reset_link"] = None
+    OUTBOX[email] = entry
 
 
 @app.get("/outbox")
@@ -390,5 +533,5 @@ async def outbox():
 
 if __name__ == "__main__":
     # uvicorn ASGI server (FastAPI). Same host/port as the vulnerable app so
-    # the Phase 2 attack scripts hit it unmodified.
+    # the Phase 2 attack scripts hit it.
     uvicorn.run(app, host="127.0.0.1", port=5000, log_level="warning")

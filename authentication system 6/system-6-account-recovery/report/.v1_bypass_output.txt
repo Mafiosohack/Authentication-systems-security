@@ -1,0 +1,64 @@
+### FIRST HARDENING ATTEMPT (v1) - bypasses ###
+
+########## otp_bruteforce ##########
+====================================================================
+ATTACK #7 - OTP brute force via missing rate limit / lockout
+Target: http://127.0.0.1:5000
+====================================================================
+
+[A] NO-LOCKOUT PROOF - spraying wrong OTPs, watching for any throttle:
+    sent 3000 wrong OTPs
+    status codes returned: {400: 4, 429: 2996}
+    HTTP 429 (rate limited)? YES
+    latency: avg 0.25 ms | first-100 0.24 ms | last-100 0.29 ms
+    measured throughput ~ 4010 req/s
+    => throttled after 4 wrong guesses; the 10^6 keyspace is out of reach.
+
+[B] skipped - the target throttles, there is nothing to brute-force.
+    (Whether that throttle can be RESET is attack_otp_lockout_reset.py.)
+
+--------------------------------------------------------------------
+[-] Brute force blocked - attempts are capped (HTTP 429).
+--------------------------------------------------------------------
+
+########## otp_lockout_reset ##########
+====================================================================
+ATTACK #7b - Reset the OTP lockout by requesting a fresh code
+Target: http://127.0.0.1:5000
+====================================================================
+[*] cycle 1: new code requested, then 4 wrong guesses -> [400, 400, 400, 400]
+[*] cycle 2: new code requested, then 4 wrong guesses -> [400, 400, 400, 400]
+[*] cycle 3: new code requested, then 4 wrong guesses -> [400, 400, 400, 400]
+[*] cycle 4: new code requested, then 4 wrong guesses -> [400, 400, 400, 400]
+
+[*] wrong guesses the server evaluated: 16
+    guesses refused with 429:           0
+    advertised per-account cap:         5
+
+--------------------------------------------------------------------
+[+] ATTACKER GAIN - the per-account lockout never fired. Each new
+    code reset the counter, so the only limit left is the per-IP cap.
+    At 20 guesses/min from ONE IP a 50% crack takes ~24 days;
+    from 50 IPs ~12 hours. (extrapolated from the cap,
+    not run end to end.) Noisy - the victim gets a mail per cycle -
+    but noise is detection, not prevention. (CWE-307)
+--------------------------------------------------------------------
+
+########## enumeration_side_channels ##########
+====================================================================
+ATTACK #1b/#3b - Enumeration via timing and the attacker's own inbox
+Target: http://127.0.0.1:5000
+====================================================================
+
+[A] our inbox  after username 'root': kind='exists' | after a free username: kind='verify'
+[B] /register  new address   39.8 ms | existing address    0.8 ms -> 49.2x
+[C] /login     existing acct   35.9 ms | missing acct       73.2 ms -> 2.0x
+
+--------------------------------------------------------------------
+[+] ATTACKER GAIN - identical response bodies, but account existence
+    still leaks through:
+      - username collision visible in attacker's own inbox
+      - register timing (49.2x)
+      - login timing (2.0x)
+    (CWE-208 observable timing discrepancy, CWE-204)
+--------------------------------------------------------------------

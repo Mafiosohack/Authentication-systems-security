@@ -1,33 +1,39 @@
+### HARDENED BUILD r2 - on-merits asserts (HARNESS_EXPOSE_TOKENS=1) ###
 
-==================================================================
-HAPPY PATH - legitimate recovery still works end-to-end
-==================================================================
-delivered token (from Alice's own mailbox): 9HRJq0wTYAPk...
-delivered otp: 944460
-reset via link token -> 200 {'status': 'password reset', 'account': 'alice@corp.example'}
-login with new password -> {'status': 'ok', 'username': 'alice', 'is_admin': False}
+== Happy path
+  [PASS] register + verify-email activates the account
+  [PASS] login works after verification
+  [PASS] reset via link token
+  [PASS] OTP path mints a reset token
+  [PASS] reset via OTP-minted token
 
-==================================================================
-#6 ON MERITS - single-use + invalidation (attacker HOLDS a real token)
-==================================================================
-attacker holds a valid victim token: jalNCoxj-p3n...
-use #1 (legitimate) -> 200 {'status': 'password reset', 'account': 'victim@corp.example'}
-use #2 REPLAY same token -> 400 {'error': 'invalid or expired token'}
-login with replayed pw ? -> False (False = replay blocked)
-older sibling token after a completed reset -> 400 {'error': 'invalid or expired token'} (400 = all tokens invalidated)
+== #1 enrollment: pre-hijack, username channel, normalization
+  [PASS] unverified sign-up cannot log in (no pre-hijack)
+  [PASS] taken vs free username: same mail kind in the attacker's inbox
+  [PASS] taken username surfaces only after proving the mailbox (409)
+  [PASS] case variant of an existing address is the SAME account (owner gets 'exists')
+  [PASS] 14-character password rejected (NIST 800-63B-4 minimum 15)
 
-==================================================================
-#8 ON MERITS - binding: attacker's OWN valid token cannot touch root
-==================================================================
-attacker's OWN legitimate token: 1IrK6mEHb3Xl...
-reset attempt with 'email':'root@corp.example' -> 200 {'status': 'password reset', 'account': 'mallory@evil.example'}
-  -> note 'account' in the response is the TOKEN's owner, not root
-login root with 'pwned' ? -> False (False = root untouched)
-login root with original admin pw ? -> True (True = still intact)
-login mallory with 'pwned' (her OWN reset applied) ? -> True (True = only her account changed)
+== #2 mass assignment on merits (account fully verified)
+  [PASS] is_admin:1 in the payload is ignored
 
-------------------------------------------------------------------
-[+] DEFENDER RESULT - even handed real tokens, the attacker cannot
-    replay them, cannot outlive invalidation, and cannot redirect a
-    reset to another account. Legit recovery still works.
-------------------------------------------------------------------
+== #6 single use + sibling invalidation
+  [PASS] first use works
+  [PASS] replaying the same token fails
+  [PASS] older sibling token dies with the reset
+  [PASS] owner is notified of the change
+
+== #8 binding: attacker's own token cannot touch root
+  [PASS] reset applies to the token's owner
+  [PASS] root unchanged
+
+== #7 OTP budget survives re-issue, and the real user is not locked out
+  [PASS] only 5 wrong guesses evaluated across 3 fresh codes  ([400, 400, 400, 400, 429, 429])
+  [PASS] even the CORRECT code is refused once the budget is spent
+  [PASS] ...but the link token still recovers the account (no lockout DoS)
+  [PASS] unknown address hits 429 at the same count (no oracle)  ([400, 400, 400, 400, 429, 429])
+
+== Recovery-mail issuance cap
+  [PASS] 6th request inside the hour issues nothing new
+
+22/22 checks passed

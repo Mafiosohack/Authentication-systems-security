@@ -247,32 +247,45 @@ the design brief and `attack_lab/README.md` for the visual console)
 | Role | File | Port |
 |------|------|------|
 | Vulnerable (Flask) | `vulnerable/vulnerable_account_recovery.py` | 5000 |
-| Hardened (FastAPI) | `hardened/hardened_account_recovery.py` | 5000, same JSON shapes so attacks run unmodified |
-| Attacks | `attacks/attack_*.py`, one per vulnerability | |
+| Hardened (FastAPI), revision 2 | `hardened/hardened_account_recovery.py` | 5000, same JSON shapes; adds `POST /verify-email` |
+| First hardening attempt (kept as evidence) | `hardened/v1_first_attempt_account_recovery.py` | 5000 |
+| Attacks | `attacks/attack_*.py`, one per vulnerability, plus `attack_otp_lockout_reset.py` (#7b) and `attack_enumeration_side_channels.py` (#1b/#3b) | |
+| On-merits asserts | `verify_hardened.py`, starts its own server | 5000 |
+| Evidence generator | `run_evidence.py`, fresh server per attack | 5000 |
 | Visual attack lab | `attack_lab/attack_lab.py` | 8000, toggles the target between builds |
-| Evidence | `report/.vuln_before_output.txt`, `report/.hardened_after_output.txt`, `report/.hardened_onmerits_output.txt` | |
+| Evidence | `report/.vuln_before_output.txt`, `report/.v1_bypass_output.txt`, `report/.hardened_after_output.txt`, `report/.hardened_onmerits_output.txt` | |
 
 | # | Vulnerability | Hardened fix |
 |---|---------------|--------------|
-| 1 | distinct "username/email taken" errors | one generic response either way |
+| 1 | distinct "username/email taken" errors | one generic response, identical work on both branches, account live only after email verification |
 | 2 | `User(**json)` mass assignment to admin | explicit Pydantic allowlist; `is_admin` never client-settable |
 | 3 | known vs unknown email diverge in recovery | identical response and code path |
 | 4 | reset link built from the `Host` header | link built from server-side `BASE_URL` |
 | 5 | token is `int(time*1000)`, OTP from `random` | `secrets`; token stored as sha256 at rest |
 | 6 | no expiry, no single use | 15-minute TTL, delete on use, invalidate all sibling tokens |
-| 7 | no OTP lockout | 5 attempts per challenge plus per-IP sliding window |
+| 7 | no OTP lockout | 5 wrong codes per address per 24 h that a new code does not reset, recovery mail capped at 5/h, per-IP windows; the link token still works so the real user is never locked out |
 | 8 | reset target taken from client `email` | target comes only from the token record |
 
-The hardened build's `/outbox` redacts tokens by default. That means attacks 4, 6
-and 8 fail in default mode before the real defense is reached (they get a 422 for a
-null token). The honest proof that single-use, TTL and account binding work is the
-run with `HARNESS_EXPOSE_TOKENS=1`, captured in `report/.hardened_onmerits_output.txt`.
+The first hardened build passed all eight scripts and was still broken in three
+places: its OTP lockout reset whenever a new code was requested, `/register` leaked
+existence through timing (about 49x) and through the attacker's own inbox, and the
+`/login` equaliser made missing accounts 2x slower. Revision 2 closes them; the v1
+file and its bypass output are kept because the bypasses are the point of the
+system. See section 5.1 of the report.
+
+The hardened build's `/outbox` redacts tokens by default, so attacks 4, 6 and 8 fail
+in default mode before the real defense is reached (they get a 422 for a null token),
+and #2 cannot follow the verification link. The honest proof is `verify_hardened.py`
+(22 asserts, run with `HARNESS_EXPOSE_TOKENS=1`), captured in
+`report/.hardened_onmerits_output.txt`.
 
 ```bash
 cd "authentication system 6/system-6-account-recovery"
 python vulnerable/vulnerable_account_recovery.py             # :5000, then run attacks/*.py
 python hardened/hardened_account_recovery.py                 # :5000 (stop the vulnerable one first)
 HARNESS_EXPOSE_TOKENS=1 python hardened/hardened_account_recovery.py   # on-merits mode for #6/#8
+python verify_hardened.py                                    # asserts every fix (starts its own server)
+python run_evidence.py                                       # regenerate report/.*_output.txt
 python attack_lab/attack_lab.py                              # visual console on :8000
 ```
 
@@ -296,9 +309,12 @@ Still open, deliberately left in place and documented rather than quietly patche
   `spa-no-secret`. A forged token signed with that constant passes the strict
   verifier for the `spa` audience. No SPA relying party exists in the repository
   to submit it to, but any that verified correctly would accept it.
-- **System 6:** `/register` hashes the password only on the new-account branch, so
-  an existing email answers in about 7 ms and a new one in about 65 ms. The bodies
-  are identical, the timing is not.
+- **System 6 (closed in revision 2):** the register timing gap listed here earlier,
+  plus three findings from a later review (OTP lockout reset by a new code, username
+  collision visible in the attacker's own inbox, login equaliser doubling the gap).
+  Residual: a taken username is revealed at `/verify-email`, to someone who has
+  proved control of a mailbox. The vulnerable `/register` was also found to be SQL
+  injection, now documented in its source.
 - **Systems 3, 4, 5:** no rate limiting on the primary credential endpoint of any
   of them. System 1 and System 6 are the only builds with throttling.
 - **System 1 report:** the sentence claiming the hardened build "trips obvious

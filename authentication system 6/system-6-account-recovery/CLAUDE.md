@@ -60,6 +60,15 @@ One-to-one with the table above:
 - `attacks/attack_otp_bruteforce.py`           (#7)
 - `attacks/attack_idor_reset.py`               (#8)
 
+Added in revision 2 to attack the FIXES, not new vulnerabilities (the map stays at 8):
+
+- `attacks/attack_otp_lockout_reset.py`          (#7b: can the #7 lockout be reset?)
+- `attacks/attack_enumeration_side_channels.py`  (#1b/#3b: timing + attacker's-own-inbox)
+
+The first hardening attempt they broke is kept at
+`hardened/v1_first_attempt_account_recovery.py`. `verify_hardened.py` asserts every
+fix on its merits; `run_evidence.py` regenerates `report/.*_output.txt`.
+
 ## Report structure (Phase 4)
 
 1. Executive Summary — what this system is, why it matters (1 paragraph)

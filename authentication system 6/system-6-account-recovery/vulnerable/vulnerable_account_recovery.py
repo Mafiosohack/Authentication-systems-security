@@ -88,7 +88,7 @@ def register():
 
     # VULN #1 — USER ENUMERATION AT ENROLLMENT
     # Distinct error messages tell an attacker exactly which usernames/emails
-    # already exist. Combined with the recovery flow's enumeration (VULN #2),
+    # already exist. Combined with the recovery flow's enumeration (VULN #3),
     # an attacker can map the entire user base.
     if query("SELECT 1 FROM users WHERE username=?", (data.get("username"),), one=True):
         return jsonify(error="username already taken"), 409
@@ -100,6 +100,17 @@ def register():
     # "is_admin": 1 to their signup payload registers as an administrator.
     # No allowlist of settable fields, no email verification before the
     # account is live.
+    #
+    # ALSO SQL INJECTION (found in review; outside the 8-item map, so it has
+    # no attack script, but it is real): the JSON KEYS are pasted into the
+    # column list unescaped. Only the values are parameterized. One request
+    # with the key
+    #   "username, email, password) SELECT password, ?, 'p' FROM users WHERE username='root' --"
+    # and the value "atk@evil.test" creates an account whose USERNAME is
+    # root's plaintext password; logging in as atk@evil.test / p returns it.
+    # So the root cause is "SQL built from client input", and an allowlist of
+    # fields (the #2 fix) closes it only because it also stops keys reaching
+    # the SQL text.
     cols = ", ".join(data.keys())
     placeholders = ", ".join("?" for _ in data)
     _conn.execute(
