@@ -307,16 +307,7 @@ OWASP ASVS v4 sections 2 and 2.5, and the CWE entries cited inline in each attac
 
 ## How I built this
 
-> **Draft, to edit before merging.** The first paragraph is based on the commit
-> history. The bracketed lines are for you to fill in or delete; nothing in
-> them has been claimed on your behalf.
-
 I built this series with help from AI assistants: Claude Code is credited as co-author on some commits, and several hardened apps were first produced in a Claude chat workspace before being added here.
-
-- **What I decided myself:** [the problem, the scope, and the design choices you made]
-- **What I checked myself:** [what you ran or tested by hand, and against what]
-- **What the AI wrote:** [which parts were mostly generated, and how you reviewed them]
-- **What I can walk through without notes:** [two or three parts of the design you can explain in an interview]
 
 ## License
 
