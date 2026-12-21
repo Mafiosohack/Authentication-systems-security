@@ -6,7 +6,7 @@ A clean rebuild of the recovery + enrollment flow with security designed in,
 not patched on. Endpoints and JSON shapes match the vulnerable Flask app so
 the Phase 2 attack scripts run against it UNMODIFIED (same host/port 5000).
 
-Each of the 8 vulnerabilities from the CLAUDE.md map is addressed below, and
+Each of the 8 vulnerabilities from the DESIGN_BRIEF.md map is addressed below, and
 every security decision is inline-commented with the WHY and the TRADEOFF.
 
 Run:  python hardened_account_recovery.py     (serves on 127.0.0.1:5000)
