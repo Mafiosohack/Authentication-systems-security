@@ -71,7 +71,7 @@ and that all attacks and defenses behave exactly as the scripts' own pass/fail l
 1. `python verify_against_library.py` — proof the crypto is real.
 2. `python server.py` — start the vulnerable server (port 5006).
 3. `python attack1_challenge_replay.py`, `attack2_origin_confusion.py`, `attack3_counter_clone.py`.
-4. `python mnt/user-data/outputs/system3_fido2/hardened/server.py` — start the hardened server (port 5007).
+4. `python hardened/server.py` — start the hardened server (port 5007).
 5. `python rerun_attacks.py` — the same three attacks against the hardened server.
 
 ---

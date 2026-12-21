@@ -38,15 +38,8 @@ Node is needed only if you want to regenerate the System 4 Word report
 
 ## Repository layout note
 
-Two systems keep their hardened build under a `mnt/user-data/outputs/...` path.
-That is where the files were produced originally, and the attack and verify
-scripts refer to those paths, so they were kept rather than moved:
-
-```
-authentication program/mnt/user-data/outputs/system1/hardened/app.py
-authentication system 2/mnt/user-data/outputs/system2/hardened/app.py
-authentication program 3/mnt/user-data/outputs/system3_fido2/hardened/server.py
-```
+Each system keeps its hardened build in a `hardened/` folder next to the
+vulnerable app, for example `authentication program/hardened/app.py`.
 
 Runtime databases (`*.db`), `__pycache__`, virtual environments and local tool
 settings are git-ignored.
@@ -60,7 +53,7 @@ settings are git-ignored.
 | Role | File | Port |
 |------|------|------|
 | Vulnerable app | `app.py` | 5000 |
-| Hardened app | `mnt/user-data/outputs/system1/hardened/app.py` | 5001 |
+| Hardened app | `hardened/app.py` | 5001 |
 | Attack chain | `attack_demo.py` | targets the port set in `TARGET` at the top of the file |
 | DVWA variant | `dvwa_attack_demo.py` | external DVWA host, not part of the local lab |
 | Report | `SYSTEM1_REPORT.md`, `DEMO_GUIDE.md` | |
@@ -77,7 +70,7 @@ comparison and a dummy hash so missing users cost the same time as real ones.
 ```bash
 cd "authentication program"
 python app.py                                                # vulnerable, :5000
-python mnt/user-data/outputs/system1/hardened/app.py         # hardened, :5001
+python hardened/app.py         # hardened, :5001
 python attack_demo.py                                        # enumeration -> brute force -> offline MD5 crack
 ```
 
@@ -93,7 +86,7 @@ Known documentation gap: `attack_demo.py`'s docstring says it targets :5000 but 
 | Role | File | Port |
 |------|------|------|
 | Vulnerable app | `app.py` | 5002 |
-| Hardened app | `mnt/user-data/outputs/system2/hardened/app.py` | 5004 |
+| Hardened app | `hardened/app.py` | 5004 |
 | Attacks 1 to 4 | `attack_demo.py` | targets :5002 |
 | Attack 5, AiTM relay | `relay_proxy.py` + `victim_simulator.py` | proxy on :5003 relaying to :5002 |
 | Hardened verification | `verify_hardened.py` | targets :5004, asserts on replay, window and lockout |
@@ -119,7 +112,7 @@ python app.py                                                # vulnerable, :5002
 python attack_demo.py                                        # bypass, secret leak, replay, brute-force surface
 python relay_proxy.py                                        # then, in another terminal:
 python victim_simulator.py                                   # victim "logs in" through the proxy
-python mnt/user-data/outputs/system2/hardened/app.py         # hardened, :5004
+python hardened/app.py         # hardened, :5004
 python verify_hardened.py                                    # asserts replay/window/lockout hold
 ```
 
@@ -138,7 +131,7 @@ python verify_hardened.py                                    # asserts replay/wi
 | Protocol walkthrough | `ceremony_demo.py` | prints every byte of both ceremonies |
 | Credibility proof | `verify_against_library.py` | production `py_webauthn` accepts our output |
 | Vulnerable RP | `server.py` | 5006 |
-| Hardened RP | `mnt/user-data/outputs/system3_fido2/hardened/server.py` | 5007 |
+| Hardened RP | `hardened/server.py` | 5007 |
 | Attacks | `attack1_challenge_replay.py`, `attack2_origin_confusion.py`, `attack3_counter_clone.py` | |
 | Re-run against hardened | `rerun_attacks.py` | exits non-zero if any attack succeeds |
 
@@ -162,7 +155,7 @@ python server.py                                             # vulnerable, :5006
 python attack1_challenge_replay.py                           # each attack succeeds
 python attack2_origin_confusion.py
 python attack3_counter_clone.py
-python mnt/user-data/outputs/system3_fido2/hardened/server.py   # hardened, :5007
+python hardened/server.py   # hardened, :5007
 python rerun_attacks.py                                      # same three attacks, all rejected
 ```
 
@@ -241,7 +234,7 @@ Known documentation gap: `jwt_engine.py`'s docstring references a
 
 ## System 6: Account recovery and enrollment
 
-**Folder:** `authentication system 6/system-6-account-recovery/` (see `CLAUDE.md` for
+**Folder:** `authentication system 6/system-6-account-recovery/` (see `DESIGN_BRIEF.md` for
 the design brief and `attack_lab/README.md` for the visual console)
 
 | Role | File | Port |
@@ -311,6 +304,19 @@ RFC 6238 and 4226 (TOTP/HOTP), WebAuthn Level 2 and FIDO2 CTAP, RFC 6749/6750/76
 and RFC 9700 (OAuth 2.0 Security BCP), OpenID Connect Core 1.0, RFC 7515/7518/7519
 and RFC 8725 (JWT/JWS and best practices), RFC 9449 (DPoP), NIST SP 800-63B,
 OWASP ASVS v4 sections 2 and 2.5, and the CWE entries cited inline in each attack.
+
+## How I built this
+
+> **Draft, to edit before merging.** The first paragraph is based on the commit
+> history. The bracketed lines are for you to fill in or delete; nothing in
+> them has been claimed on your behalf.
+
+I built this series with help from AI assistants: Claude Code is credited as co-author on some commits, and several hardened apps were first produced in a Claude chat workspace before being added here.
+
+- **What I decided myself:** [the problem, the scope, and the design choices you made]
+- **What I checked myself:** [what you ran or tested by hand, and against what]
+- **What the AI wrote:** [which parts were mostly generated, and how you reviewed them]
+- **What I can walk through without notes:** [two or three parts of the design you can explain in an interview]
 
 ## License
 
