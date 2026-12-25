@@ -305,10 +305,6 @@ and RFC 9700 (OAuth 2.0 Security BCP), OpenID Connect Core 1.0, RFC 7515/7518/75
 and RFC 8725 (JWT/JWS and best practices), RFC 9449 (DPoP), NIST SP 800-63B,
 OWASP ASVS v4 sections 2 and 2.5, and the CWE entries cited inline in each attack.
 
-## How I built this
-
-I built this series with help from AI assistants: Claude Code is credited as co-author on some commits, and several hardened apps were first produced in a Claude chat workspace before being added here.
-
 ## License
 
 MIT. See `LICENSE`.
